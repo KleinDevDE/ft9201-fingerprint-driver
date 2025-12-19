@@ -3,6 +3,7 @@
 #include <linux/usb.h>
 
 #include "./ft9201.h"
+#include "./ft9201_firmware.h"
 
 MODULE_AUTHOR("Mak Krnic <mak@banianitc.com>");
 MODULE_LICENSE("GPL v2");
@@ -10,10 +11,9 @@ MODULE_DESCRIPTION("FT9201 Fingeprint reader driver");
 
 #define VENDOR_ID 0x2808
 #define PRODUCT_ID 0x93a9
-
 static struct usb_device_id ft9201_table[] = {
-		{USB_DEVICE(VENDOR_ID, PRODUCT_ID)},
-		{}
+                {USB_DEVICE(VENDOR_ID, PRODUCT_ID)},
+                {}
 };
 MODULE_DEVICE_TABLE(usb, ft9201_table);
 
@@ -23,12 +23,14 @@ MODULE_DEVICE_TABLE(usb, ft9201_table);
 
 #define USB_CONTROL_OP_TIMEOUT 1000
 #define USB_READ_OP_TIMEOUT 1000
+#define USB_WRITE_OP_TIMEOUT 1000
 
 struct ft9201_device {
 	struct usb_device *udev;
 	struct usb_interface *interface;
 	struct semaphore	limit_sem;		/* limiting the number of writes in progress */
 	__u8			bulk_in_endpointAddr;	/* the address of the bulk in endpoint */
+	__u8			bulk_out_endpointAddr;	/* the address of the bulk out endpoint */
 	int			errors;			/* the last request tanked */
 	spinlock_t		err_lock;		/* lock for errors */
 	struct kref		kref;
@@ -86,8 +88,8 @@ static const struct file_operations ft9201_fops = {
  * and to have the device registered with the driver core
  */
 static struct usb_class_driver ft9201_class = {
-		.name =	        "fpreader%d",
-		.fops =	        &ft9201_fops,
+		.name =		"fpreader%d",
+		.fops =		&ft9201_fops,
 		.minor_base =   FT9201_MINOR_BASE,
 };
 
@@ -104,6 +106,190 @@ static struct usb_class_driver ft9201_class = {
 #define FT9201_REG_MCU_SENSOR_STATUS_INDEX 0x20
 
 #define FT9201_AFE_0X30_SUCCESSFUL_RESPONSE 0xbb
+
+struct ft9201_vendor_command {
+	__u8 request;
+	__u16 value;
+	__u16 index;
+	__u8 repeat;
+};
+
+static int ft9201_vendor_control_write(struct ft9201_device *dev, __u8 request,
+				       __u16 value, __u16 index)
+{
+	int retval;
+
+	retval = usb_control_msg_send(
+			dev->udev,
+			0,
+			request,
+			USB_DIR_OUT | USB_TYPE_VENDOR | USB_RECIP_DEVICE,
+			value,
+			index,
+			NULL,
+			0,
+			USB_CONTROL_OP_TIMEOUT,
+			GFP_KERNEL);
+
+	if (retval) {
+		dev_err(&dev->interface->dev,
+			"Error sending vendor request 0x%02x: %d\n",
+			request, retval);
+	}
+
+	return retval;
+}
+
+static int ft9201_send_vendor_sequence(struct ft9201_device *dev,
+			const struct ft9201_vendor_command *commands,
+			size_t command_count)
+{
+	size_t i;
+
+	for (i = 0; i < command_count; i++) {
+		__u8 repeat = commands[i].repeat ? commands[i].repeat : 1;
+		__u8 j;
+
+		for (j = 0; j < repeat; j++) {
+			int ret = ft9201_vendor_control_write(dev,
+						commands[i].request,
+						commands[i].value,
+						commands[i].index);
+			if (ret) {
+				return ret;
+			}
+		}
+	}
+
+	return 0;
+}
+
+static int ft9201_bulk_send(struct ft9201_device *dev, const void *data,
+		       size_t length)
+{
+	int retval;
+	int actual_length = 0;
+
+	if (!dev->bulk_out_endpointAddr) {
+		dev_err(&dev->interface->dev, "Bulk out endpoint not configured\n");
+		return -ENODEV;
+	}
+
+	retval = usb_bulk_msg(
+			dev->udev,
+			usb_sndbulkpipe(dev->udev, dev->bulk_out_endpointAddr),
+			(void *)data,
+			length,
+			&actual_length,
+			USB_WRITE_OP_TIMEOUT);
+
+	if (retval) {
+		dev_err(&dev->interface->dev, "Error sending bulk data: %d\n", retval);
+		return retval;
+	}
+
+	if (actual_length != length) {
+		dev_err(&dev->interface->dev,
+			"Short bulk write (%d/%zu)\n", actual_length, length);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static int ft9201_stream_firmware(struct ft9201_device *dev,
+                              const unsigned char *data,
+                              size_t size)
+{
+        size_t offset = 0;
+        int ret = 0;
+
+        while (offset < size) {
+                size_t chunk = min_t(size_t, 64, size - offset);
+
+                ret = ft9201_bulk_send(dev, data + offset, chunk);
+                if (ret) {
+                        return ret;
+                }
+
+		offset += chunk;
+	}
+
+	return ret;
+}
+
+static int ft9201_load_firmware(struct ft9201_device *dev)
+{
+	static const struct ft9201_vendor_command pre_firmware[] = {
+		{ .request = 0x22, .value = 0x0070, .index = 0x0070, .repeat = 2 },
+		{ .request = 0x64, .value = 0x9001, .index = 0x0000, .repeat = 5 },
+		{ .request = 0x64, .value = 0x0603, .index = 0x00f9, .repeat = 1 },
+		{ .request = 0x34, .value = 0x0002, .index = 0x0000, .repeat = 1 },
+		{ .request = 0x35, .value = 0x0004, .index = 0x85c0, .repeat = 1 },
+	};
+	static const struct ft9201_vendor_command pre_stream[] = {
+		{ .request = 0x03, .value = 0x0001, .index = 0x00a4, .repeat = 1 },
+		{ .request = 0x57, .value = 0x0000, .index = 0x0000, .repeat = 1 },
+		{ .request = 0x66, .value = 0x00df, .index = 0x00c8, .repeat = 1 },
+		{ .request = 0x66, .value = 0x001d, .index = 0x00f1, .repeat = 1 },
+		{ .request = 0x66, .value = 0x0001, .index = 0x00f4, .repeat = 1 },
+		{ .request = 0x22, .value = 0x0070, .index = 0x0070, .repeat = 2 },
+		{ .request = 0x57, .value = 0x0000, .index = 0x0000, .repeat = 1 },
+		{ .request = 0x69, .value = 0x0055, .index = 0x00c2, .repeat = 1 },
+		{ .request = 0x57, .value = 0x0000, .index = 0x0000, .repeat = 1 },
+		{ .request = 0x69, .value = 0x0055, .index = 0x00c2, .repeat = 1 },
+		{ .request = 0x57, .value = 0x0000, .index = 0x0000, .repeat = 1 },
+		{ .request = 0x69, .value = 0x0055, .index = 0x00c2, .repeat = 1 },
+		{ .request = 0x34, .value = 0x00ff, .index = 0x0000, .repeat = 1 },
+		{ .request = 0x34, .value = 0x0002, .index = 0x0000, .repeat = 1 },
+		{ .request = 0x35, .value = 0x0040, .index = 0x0000, .repeat = 1 },
+	};
+        static const struct ft9201_vendor_command post_stream[] = {
+                { .request = 0x40, .value = 0x0000, .index = 0x0000, .repeat = 2 },
+                { .request = 0x22, .value = 0x0070, .index = 0x0070, .repeat = 2 },
+		{ .request = 0x3b, .value = 0x0000, .index = 0x0022, .repeat = 1 },
+		{ .request = 0x3b, .value = 0x000e, .index = 0x0023, .repeat = 1 },
+		{ .request = 0x3b, .value = 0x0001, .index = 0x0001, .repeat = 1 },
+		{ .request = 0x3b, .value = 0x000f, .index = 0x0041, .repeat = 1 },
+		{ .request = 0x3b, .value = 0x00bb, .index = 0x0030, .repeat = 1 },
+		{ .request = 0x3b, .value = 0x0001, .index = 0x001f, .repeat = 1 },
+		{ .request = 0x3b, .value = 0x0001, .index = 0x001e, .repeat = 1 },
+	};
+
+        int ret;
+        static const unsigned char firmware_header[] = { 0x11, 0xee, 0x02, 0x00 };
+
+        ret = ft9201_send_vendor_sequence(dev, pre_firmware, ARRAY_SIZE(pre_firmware));
+        if (ret) {
+                return ret;
+        }
+
+        ret = ft9201_bulk_send(dev, firmware_header, sizeof(firmware_header));
+        if (ret) {
+                return ret;
+        }
+
+        ret = ft9201_send_vendor_sequence(dev, pre_stream, ARRAY_SIZE(pre_stream));
+        if (ret) {
+                return ret;
+        }
+
+        ret = ft9201_stream_firmware(dev, ft9201_firmware_data, ft9201_firmware_size);
+        if (ret) {
+                return ret;
+        }
+
+        ret = ft9201_send_vendor_sequence(dev, post_stream, ARRAY_SIZE(post_stream));
+
+        if (!ret) {
+                dev_info(&dev->interface->dev,
+                         "Embedded firmware image (%zu bytes) loaded successfully\n",
+                         ft9201_firmware_size);
+        }
+
+        return ret;
+}
+
 
 static long ft9201_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
@@ -556,11 +742,21 @@ static int ft9201_initialize(struct ft9201_device *dev)
 
 	dev_info(&dev->interface->dev, "ioctl initialize");
 
+	errCode = mutex_lock_interruptible(&dev->io_mutex);
+	if (errCode) {
+		return errCode;
+	}
+
+	errCode = ft9201_load_firmware(dev);
+	if (errCode) {
+		goto out;
+	}
+
 	// errCode = ft9201_prepare_for_mcu_status_check(dev);
 	errCode = ft9201_get_sensor_mcu_states(dev, &sensor_status);
 	if (errCode) {
 		dev_err(&dev->interface->dev, "Error getting sensor status");
-		return errCode;
+		goto out;
 	}
 
 	if (sensor_status != 1) {
@@ -580,7 +776,7 @@ static int ft9201_initialize(struct ft9201_device *dev)
 			errCode = ft9201_read_sensor_dimensions(dev);
 			if (errCode) {
 				dev_err(&dev->interface->dev, "Error reading sensor dimensions: %d", errCode);
-				return errCode;
+				goto out;
 			}
 
 			dev_info(&dev->interface->dev, "Image dimensions: %d x %d", dev->device_status.sensor_width, dev->device_status.sensor_height);
@@ -637,7 +833,7 @@ static int ft9201_initialize(struct ft9201_device *dev)
 		errCode = ft9201_read_sensor_dimensions(dev);
 		if (errCode) {
 			dev_err(&dev->interface->dev, "Error reading sensor dimensions: %d", errCode);
-			return errCode;
+			goto out;
 		}
 
 		if (dev->device_status.chip_variant == 2 || dev->device_status.chip_variant == 3) {
@@ -655,6 +851,9 @@ static int ft9201_initialize(struct ft9201_device *dev)
 		dev->device_status.initialized = 1;
 		dev_info(&dev->interface->dev, "Device initialization successful");
 	}
+
+out:
+	mutex_unlock(&dev->io_mutex);
 	return errCode;
 }
 
@@ -935,6 +1134,7 @@ static int ft9201_probe(struct usb_interface *intf, const struct usb_device_id *
 	sema_init(&dev->limit_sem, WRITES_IN_FLIGHT);
 	spin_lock_init(&dev->err_lock);
 	init_waitqueue_head(&dev->bulk_in_wait);
+	mutex_init(&dev->io_mutex);
 
 	dev->udev = usb_get_dev(udev);
 	dev->interface = usb_get_intf(intf);
@@ -948,6 +1148,7 @@ static int ft9201_probe(struct usb_interface *intf, const struct usb_device_id *
 	}
 
 	dev->bulk_in_endpointAddr = bulk_in->bEndpointAddress;
+	dev->bulk_out_endpointAddr = bulk_out->bEndpointAddress;
 
 	/* save our data pointer in this interface device */
 	usb_set_intfdata(intf, dev);

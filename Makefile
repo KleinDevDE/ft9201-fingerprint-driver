@@ -1,4 +1,5 @@
 obj-m += ft9201.o
+ft9201-objs := ft9201.o ft9201_firmware.o
 
 util_objs = util_main.o
 
